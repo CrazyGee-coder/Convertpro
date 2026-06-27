@@ -1,0 +1,217 @@
+"""
+converters.py — handles all file conversion logic
+Uses: LibreOffice (for Office <-> PDF), Pillow (images), pypdf, python-docx
+"""
+
+import os, uuid, subprocess
+from pathlib import Path
+
+
+def convert_file(input_path: str, target_format: str, output_dir: str) -> str:
+    """
+    Convert input_path to target_format.
+    Returns path to the output file.
+    """
+    ext = Path(input_path).suffix.lower().lstrip(".")
+    target = target_format.lower().strip(".")
+
+    router = {
+        # Images → PDF
+        ("png",  "pdf"): image_to_pdf,
+        ("jpg",  "pdf"): image_to_pdf,
+        ("jpeg", "pdf"): image_to_pdf,
+        ("webp", "pdf"): image_to_pdf,
+        ("bmp",  "pdf"): image_to_pdf,
+        ("gif",  "pdf"): image_to_pdf,
+
+        # PDF → Image
+        ("pdf", "png"): pdf_to_image,
+        ("pdf", "jpg"): pdf_to_image,
+
+        # Office → PDF  (LibreOffice)
+        ("docx", "pdf"): office_to_pdf,
+        ("doc",  "pdf"): office_to_pdf,
+        ("xlsx", "pdf"): office_to_pdf,
+        ("xls",  "pdf"): office_to_pdf,
+        ("pptx", "pdf"): office_to_pdf,
+        ("ppt",  "pdf"): office_to_pdf,
+
+        # PDF → Office  (LibreOffice Writer can export to docx)
+        ("pdf", "docx"): pdf_to_docx,
+        ("pdf", "xlsx"): pdf_to_xlsx,
+    }
+
+    key = (ext, target)
+    if key not in router:
+        raise ValueError(f"Conversion from .{ext} to .{target} is not supported.")
+
+    return router[key](input_path, target, output_dir)
+
+
+# ─────────────────────────────────────────────
+# IMAGE → PDF
+# ─────────────────────────────────────────────
+def image_to_pdf(input_path, target, output_dir):
+    from PIL import Image
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    output_path = os.path.join(output_dir, f"{uuid.uuid4()}.pdf")
+
+    img = Image.open(input_path)
+    if img.mode in ("RGBA", "P"):
+        img = img.convert("RGB")
+
+    img_w, img_h = img.size
+    page_w, page_h = A4
+
+    # Scale image to fit A4 with margins
+    margin = 40
+    max_w = page_w - 2 * margin
+    max_h = page_h - 2 * margin
+    ratio = min(max_w / img_w, max_h / img_h)
+    draw_w = img_w * ratio
+    draw_h = img_h * ratio
+
+    x = (page_w - draw_w) / 2
+    y = (page_h - draw_h) / 2
+
+    # Save temp JPEG for ReportLab
+    tmp_jpg = input_path + "_tmp.jpg"
+    img.save(tmp_jpg, "JPEG", quality=95)
+
+    c = canvas.Canvas(output_path, pagesize=A4)
+    c.drawImage(tmp_jpg, x, y, width=draw_w, height=draw_h)
+    c.save()
+
+    os.remove(tmp_jpg)
+    return output_path
+
+
+# ─────────────────────────────────────────────
+# PDF → IMAGE
+# ─────────────────────────────────────────────
+def pdf_to_image(input_path, target, output_dir):
+    """Convert first page of PDF to image using pdf2image / poppler."""
+    try:
+        from pdf2image import convert_from_path
+        images = convert_from_path(input_path, dpi=200, first_page=1, last_page=1)
+        fmt = "PNG" if target == "png" else "JPEG"
+        output_path = os.path.join(output_dir, f"{uuid.uuid4()}.{target}")
+        images[0].save(output_path, fmt)
+        return output_path
+    except ImportError:
+        raise RuntimeError("pdf2image not installed. Run: pip install pdf2image")
+
+
+# ─────────────────────────────────────────────
+# OFFICE → PDF  (LibreOffice headless)
+# ─────────────────────────────────────────────
+def office_to_pdf(input_path, target, output_dir):
+    """Use LibreOffice headless to convert Word/Excel/PPT → PDF."""
+    _check_libreoffice()
+
+    result = subprocess.run(
+        [
+            "libreoffice", "--headless", "--convert-to", "pdf",
+            "--outdir", output_dir, input_path
+        ],
+        capture_output=True, text=True, timeout=60
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(f"LibreOffice error: {result.stderr}")
+
+    # LibreOffice names the output file after the input
+    base = Path(input_path).stem
+    output_path = os.path.join(output_dir, base + ".pdf")
+    if not os.path.exists(output_path):
+        raise RuntimeError("LibreOffice did not produce output file.")
+
+    # Rename to UUID to avoid conflicts
+    final_path = os.path.join(output_dir, f"{uuid.uuid4()}.pdf")
+    os.rename(output_path, final_path)
+    return final_path
+
+
+# ─────────────────────────────────────────────
+# PDF → DOCX
+# ─────────────────────────────────────────────
+def pdf_to_docx(input_path, target, output_dir):
+    """Extract text from PDF and write to a .docx file."""
+    try:
+        from pypdf import PdfReader
+        from docx import Document
+
+        reader = PdfReader(input_path)
+        doc = Document()
+        doc.add_heading("Converted Document", 0)
+
+        for i, page in enumerate(reader.pages):
+            text = page.extract_text() or ""
+            if i > 0:
+                doc.add_page_break()
+            doc.add_paragraph(f"— Page {i + 1} —")
+            for line in text.splitlines():
+                if line.strip():
+                    doc.add_paragraph(line.strip())
+
+        output_path = os.path.join(output_dir, f"{uuid.uuid4()}.docx")
+        doc.save(output_path)
+        return output_path
+
+    except ImportError as e:
+        raise RuntimeError(f"Missing library: {e}. Run: pip install pypdf python-docx")
+
+
+# ─────────────────────────────────────────────
+# PDF → XLSX
+# ─────────────────────────────────────────────
+def pdf_to_xlsx(input_path, target, output_dir):
+    """Extract tables from PDF and write to .xlsx."""
+    try:
+        import pdfplumber
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Extracted Data"
+
+        row_cursor = 1
+        with pdfplumber.open(input_path) as pdf:
+            for page_num, page in enumerate(pdf.pages):
+                tables = page.extract_tables()
+                if tables:
+                    for table in tables:
+                        for row in table:
+                            ws.append([cell or "" for cell in row])
+                            row_cursor += 1
+                        row_cursor += 1  # blank row between tables
+                else:
+                    # Fallback: dump raw text
+                    text = page.extract_text() or ""
+                    for line in text.splitlines():
+                        ws.append([line])
+                        row_cursor += 1
+
+        output_path = os.path.join(output_dir, f"{uuid.uuid4()}.xlsx")
+        wb.save(output_path)
+        return output_path
+
+    except ImportError as e:
+        raise RuntimeError(f"Missing library: {e}. Run: pip install pdfplumber openpyxl")
+
+
+# ─────────────────────────────────────────────
+# HELPERS
+# ─────────────────────────────────────────────
+def _check_libreoffice():
+    result = subprocess.run(["which", "libreoffice"], capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            "LibreOffice is not installed.\n"
+            "Install it with:\n"
+            "  Ubuntu/Debian: sudo apt install libreoffice\n"
+            "  Mac:           brew install --cask libreoffice\n"
+            "  Windows:       https://www.libreoffice.org/download"
+        )
